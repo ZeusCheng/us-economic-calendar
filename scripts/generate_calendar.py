@@ -6,7 +6,7 @@ Sources:
   filtered to USD / United States events only.
 - Forex Factory / Fair Economy XML feeds: secondary rolling source with
   impact, forecast, previous and actual values when available.
-- BEA release schedule: PCE and GDP longer-term dates.
+- Official BLS and BEA release schedules: labor, inflation, PCE and GDP.
 - US Census economic indicators calendar: retail sales, durable goods,
   housing and trade releases.
 - Federal Reserve FOMC calendar.
@@ -695,14 +695,96 @@ def get_fred_events() -> tuple[list[Event], dict[str, int]]:
 
     return events, counts
 
+def parse_bls_schedule(page: str, url: str, year: int, month: int) -> list[Event]:
+    """Read dated, timed releases from BLS's monthly Eastern-time table."""
+    events = []
+    for row in BeautifulSoup(page, "lxml").select("tr"):
+        day, clock, title = (row.find("td", class_=field, recursive=False) for field in
+                             ("date-cell", "time-cell", "desc-cell"))
+        if not (day and clock and title):
+            continue
+        info = classify(title.get_text(" ", strip=True))
+        if not info or info[0] not in {"NFP", "CPI", "PPI", "JOLTS"}:
+            continue
+        try:
+            when = datetime.strptime(
+                f"{clean(day.get_text(' ', strip=True))} "
+                f"{clean(clock.get_text(' ', strip=True))}",
+                "%A, %B %d, %Y %I:%M %p",
+            ).replace(tzinfo=ET)
+        except ValueError:
+            continue
+        if (when.year, when.month) == (year, month):
+            key, label, stars = info
+            events.append(Event(key, label, when, "BLS", url, stars))
+    return events
+
+
+def get_bls_events() -> list[Event]:
+    # Span the current and next two months without assuming the calendar year.
+    now = datetime.now(ET)
+    events = []
+    for offset in range(3):
+        year, month0 = divmod(now.year * 12 + now.month - 1 + offset, 12)
+        month = month0 + 1
+        url = f"https://www.bls.gov/schedule/{year}/{month:02d}_sched_list.htm"
+        try:
+            batch = parse_bls_schedule(fetch(url), url, year, month)
+        except requests.RequestException as exc:
+            print(f"WARNING: BLS schedule unavailable: {url}: {exc}")
+            continue
+        print(f"BLS {year}-{month:02d}: {len(batch)} matched releases")
+        events.extend(batch)
+    return events
+
+
+def parse_bea_schedule(page: str, url: str) -> list[Event]:
+    """Read the release year from BEA's table, not the reference period."""
+    events = []
+    soup = BeautifulSoup(page, "lxml")
+    for table in soup.select("table#release-schedule-table"):
+        heading = table.select_one("thead th")
+        match = re.fullmatch(r"Year\s+(20\d{2})", clean(heading.get_text()) if heading else "")
+        if not match:
+            continue
+        year = int(match[1])
+        for row in table.select("tbody tr"):
+            day = row.select_one(".scheduled-date .release-date")
+            clock = row.select_one(".scheduled-date small")
+            subject = row.select_one(".release-title")
+            if not (day and clock and subject):
+                continue
+            title = clean(subject.get_text(" ", strip=True))
+            info = classify(title)
+            # BEA abbreviates this family as "GDP (Advance Estimate)".
+            if re.match(r"^GDP\s*\(", title, re.I):
+                info = ("GDP", "🇺🇸 GDP ★★★★★", 5)
+            if not info or info[0] not in {"GDP", "PCE"}:
+                continue
+            try:
+                when = datetime.strptime(
+                    f"{clean(day.get_text())} {year} {clean(clock.get_text())}",
+                    "%B %d %Y %I:%M %p",
+                ).replace(tzinfo=ET)
+            except ValueError:  # no placeholder times for tentative releases
+                continue
+            key, label, stars = info
+            events.append(Event(key, label, when, "BEA", url, stars))
+    return events
+
+
 def get_bea_events() -> list[Event]:
-    return parse_schedule(
-        (
-            "https://www.bea.gov/news/schedule",
-            "https://www.bea.gov/news/schedule/next-year",
-        ),
-        "BEA",
-    )
+    events = []
+    for url in ("https://www.bea.gov/news/schedule?full=1",
+                "https://www.bea.gov/news/schedule/next-year"):
+        try:
+            batch = parse_bea_schedule(fetch(url), url)
+        except requests.RequestException as exc:
+            print(f"WARNING: BEA schedule unavailable: {url}: {exc}")
+            continue
+        print(f"BEA {url}: {len(batch)} matched releases")
+        events.extend(batch)
+    return events
 
 
 def get_census_events() -> list[Event]:
@@ -739,8 +821,8 @@ def get_fomc_events() -> list[Event]:
             "June 9",
             "July 28",
             "September 15",
-            "October 27",
-            "December 8",
+            # Oct. 26–27 is strategy-only under the Fed’s Nov. 12 revision.
+            "November 17",
         ),
     }
 
@@ -1004,10 +1086,17 @@ def validate(
     ics_ok = ics_successful_feeds > 0 and len(ics_events) > 0
     ff_ok = ff_successful_feeds > 0 and len(ff_events) > 0
 
-    if not ics_ok and not ff_ok and not fred_critical_ok:
+    official_critical = {
+        base_key(event.key)
+        for event in future
+        if event.start >= now and event.source in {"BLS", "BEA"}
+    }
+    official_ok = {"CPI", "PPI", "NFP", "PCE", "GDP"} <= official_critical
+    print(f"  BLS/BEA critical releases covered: {official_ok}")
+    if not (ics_ok or ff_ok or fred_critical_ok or official_ok):
         raise RuntimeError(
             "Calendar validation failed: Fair Economy ICS, Forex Factory XML, "
-            "and critical FRED calendars were all unavailable; refusing to "
+            "and official critical-release coverage were unavailable; refusing to "
             "overwrite the existing ICS."
         )
     fomc_events = [e for e in future if base_key(e.key) == "FOMC"]
@@ -1032,7 +1121,7 @@ def source_priority(event: Event) -> int:
         return 40
     if event.source == "Federal Reserve":
         return 45
-    if event.source in {"BEA", "US Census"}:
+    if event.source in {"BLS", "BEA", "US Census"}:
         return 35
     if "FRED" in event.source:
         return 30
@@ -1184,7 +1273,7 @@ def main() -> None:
     fred_events, fred_counts = get_fred_events()
 
     official_events: list[Event] = list(fred_events)
-    for getter in (get_bea_events, get_census_events, get_fomc_events):
+    for getter in (get_bls_events, get_bea_events, get_census_events, get_fomc_events):
         try:
             batch = getter()
             print(f"{getter.__name__}: {len(batch)} events")
