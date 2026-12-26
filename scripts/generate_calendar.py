@@ -16,6 +16,7 @@ device timezone, including daylight-saving changes.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
 import html
 import re
@@ -720,6 +721,29 @@ def parse_bls_schedule(page: str, url: str, year: int, month: int) -> list[Event
     return events
 
 
+BLS_SNAPSHOT = Path(__file__).with_name("bls-schedule-snapshot.csv")
+
+
+def read_bls_snapshot() -> list[Event]:
+    """Use the checked BLS release tables when live monthly pages fail."""
+    base = {key: (title, stars) for key, _, title, stars in RELEASES}
+    events = []
+    with BLS_SNAPSHOT.open(encoding="utf-8", newline="") as source:
+        for row in csv.DictReader(source):
+            key = row["key"]
+            if key not in {"NFP", "CPI", "PPI", "JOLTS"}:
+                raise ValueError(f"Unexpected BLS snapshot key: {key}")
+            when = datetime.strptime(row["release_et"], "%Y-%m-%dT%H:%M").replace(tzinfo=ET)
+            title, stars = base[key]
+            events.append(Event(
+                key, title, when, "BLS", row["official_url"], stars,
+                description_extra=f"官方排程備援，核對日期：{row['checked_on']}。發布時間可能調整。",
+            ))
+    if {event.key for event in events} != {"NFP", "CPI", "PPI", "JOLTS"}:
+        raise ValueError("BLS snapshot is missing a release family")
+    return events
+
+
 def get_bls_events() -> list[Event]:
     # Span the current and next two months without assuming the calendar year.
     now = datetime.now(ET)
@@ -735,7 +759,14 @@ def get_bls_events() -> list[Event]:
             continue
         print(f"BLS {year}-{month:02d}: {len(batch)} matched releases")
         events.extend(batch)
-    return events
+    # Use the live release time for any family/month it covers. Keep all
+    # snapshot dates in other months, including months outside the fetch window.
+    covered = {(e.key, e.start.year, e.start.month) for e in events}
+    backup = [e for e in read_bls_snapshot()
+              if e.start >= now - timedelta(days=2)
+              and (e.key, e.start.year, e.start.month) not in covered]
+    print(f"BLS: {len(events)} live releases, {len(backup)} official snapshot releases")
+    return events + backup
 
 
 def parse_bea_schedule(page: str, url: str) -> list[Event]:
@@ -1156,6 +1187,26 @@ def merge_events(
         and event.start > refresh_end
     ]
 
+    # Do not let a conflicting stale or market-feed time replace BLS's time.
+    bls_times: dict[tuple[str, int, int], set[datetime]] = {}
+    for e in fetched:
+        if e.source == "BLS":
+            bls_times.setdefault((base_key(e.key), e.start.year, e.start.month), set()).add(e.start)
+
+    def agrees_with_bls(e: Event) -> bool:
+        times = bls_times.get((base_key(e.key), e.start.year, e.start.month))
+        return times is None or e.start in times
+
+    kept_existing = [e for e in kept_existing if agrees_with_bls(e)]
+    rolling_events = [e for e in rolling_events if agrees_with_bls(e)]
+    for e in fetched:
+        if e.source == "BLS":
+            # Preserve richer same-time market variants only if they also
+            # carry at least the required alarm level.
+            rolling_events = [r for r in rolling_events if not (
+                base_key(r.key) == e.key and r.start == e.start and r.importance < e.importance
+            )]
+
     rolling_family_days = {
         (base_key(event.key), event.start.date())
         for event in rolling_events
@@ -1163,6 +1214,8 @@ def merge_events(
 
     filtered_fetched: list[Event] = []
     for event in fetched:
+        if not agrees_with_bls(event):
+            continue
         family_day = (base_key(event.key), event.start.date())
         if (
             event.start <= refresh_end
@@ -1197,6 +1250,15 @@ def merge_events(
             unique[bucket] = event
 
     result = sorted(unique.values(), key=lambda event: (event.start, event.title))
+    coverage: dict[tuple[str, datetime], int] = {}
+    for e in result:
+        k = (base_key(e.key), e.start)
+        coverage[k] = max(coverage.get(k, 0), e.importance)
+    missing_bls = [(e.key, e.start.isoformat()) for e in fetched
+                   if e.source == "BLS" and now <= e.start <= upper
+                   and coverage.get((e.key, e.start), 0) < e.importance]
+    if missing_bls:
+        raise RuntimeError(f"Final calendar dropped checked BLS releases: {missing_bls}")
     print(f"Duplicates / unsafe entries removed: {duplicates_removed}")
     print(f"Final merged events: {len(result)}")
     by_family: dict[str, int] = {}
@@ -1273,7 +1335,9 @@ def main() -> None:
     fred_events, fred_counts = get_fred_events()
 
     official_events: list[Event] = list(fred_events)
-    for getter in (get_bls_events, get_bea_events, get_census_events, get_fomc_events):
+    # A missing or invalid local BLS snapshot is fatal, not a green partial publish.
+    official_events.extend(get_bls_events())
+    for getter in (get_bea_events, get_census_events, get_fomc_events):
         try:
             batch = getter()
             print(f"{getter.__name__}: {len(batch)} events")

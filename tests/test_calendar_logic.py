@@ -3,6 +3,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 MODULE_PATH = Path(__file__).parents[1] / "scripts" / "generate_calendar.py"
 spec = importlib.util.spec_from_file_location("calendar_module", MODULE_PATH)
 calendar = importlib.util.module_from_spec(spec)
@@ -57,7 +59,8 @@ def test_2027_june_fomc_is_june_9(monkeypatch):
     assert june[0].start.day == 9
 
 
-def test_official_january_schedule_and_rendered_alerts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_official_january_schedule_and_rendered_alerts(tmp_path, monkeypatch, blocked):
     """Run the real generator end to end using official January schedule rows."""
     class FrozenDateTime(datetime):
         @classmethod
@@ -74,7 +77,12 @@ def test_official_january_schedule_and_rendered_alerts(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(calendar, "datetime", FrozenDateTime)
     monkeypatch.setattr(calendar, "YEARS", (2026, 2027))
-    monkeypatch.setattr(calendar, "fetch", lambda url, **_: pages.get(url, ""))
+    def fetch(url, **_):
+        if blocked and url.startswith("https://www.bls.gov/"):
+            raise calendar.requests.HTTPError("403 Client Error: Forbidden")
+        return pages.get(url, "")
+
+    monkeypatch.setattr(calendar, "fetch", fetch)
     monkeypatch.setattr(calendar, "get_fair_economy_ics_events", lambda: ([], 1))
     monkeypatch.setattr(calendar, "get_forex_factory_events", lambda: ([], 1))
     monkeypatch.setattr(calendar, "get_fred_events", lambda: ([], {}))
@@ -108,6 +116,9 @@ def test_official_january_schedule_and_rendered_alerts(tmp_path, monkeypatch):
         assert {line for line in lines if line.startswith("TRIGGER:")} == alarms
         assert datetime.strptime(et, "%Y%m%dT%H%M%S").replace(tzinfo=calendar.ET).astimezone(
             calendar.TPE).strftime("%Y-%m-%d %H:%M") == taipei
+    if blocked:
+        assert sum(key in {"CPI", "PPI", "NFP", "JOLTS"}
+                   for key, _ in events) == 48
     assert not any(key in {"FOMC", "FOMC_PRESS"} and start[:8] in {"20271027", "20271208"}
                    for key, start in events)
 
@@ -126,3 +137,28 @@ def test_bea_without_release_year_does_not_use_reference_year():
     fixture = Path(__file__).parent / "fixtures" / "bea-2027-01.html"
     assert calendar.parse_bea_schedule(fixture.read_text().replace("Year 2027", "Date"),
                                        "https://example.com") == []
+
+
+def test_bls_fallback_preserves_correct_times_and_alarms(monkeypatch):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 27, 0, tzinfo=calendar.UTC).astimezone(tz)
+
+    monkeypatch.setattr(calendar, "datetime", FrozenDateTime)
+    official = next(e for e in calendar.read_bls_snapshot()
+                    if e.key == "NFP" and e.start.month == 1)
+    stale = calendar.Event("NFP", "wrong day", official.start.replace(day=7),
+                           "Existing calendar", "")
+    wrong_time = calendar.Event("NFP", "wrong hour", official.start.replace(hour=9),
+                                "Forex Factory", "", 5)
+    low_impact = calendar.Event("NFP", "missing 60-minute alarm", official.start,
+                                "Forex Factory", "", 4)
+    assert calendar.merge_events([stale], [official], [wrong_time, low_impact]) == [official]
+
+
+def test_missing_bls_snapshot_stops_publish(tmp_path, monkeypatch):
+    monkeypatch.setattr(calendar, "BLS_SNAPSHOT", tmp_path / "missing.csv")
+    monkeypatch.setattr(calendar, "fetch", lambda *_args, **_kwargs: "")
+    with pytest.raises(FileNotFoundError):
+        calendar.get_bls_events()
